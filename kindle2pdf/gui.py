@@ -50,6 +50,13 @@ def launch(config: CaptureConfig | None = None) -> None:
     root = tk.Tk()
     root.title("Kindle → PDF  (auto-scroll capture)")
     root.resizable(False, False)
+    # Float above everything — including a full-screen Kindle — so the Start
+    # button stays clickable. It is minimised during capture, so it never
+    # appears in the shot.
+    try:
+        root.attributes("-topmost", True)
+    except tk.TclError:
+        pass
     pad = {"padx": 8, "pady": 4}
 
     region_var = tk.StringVar(value="(not set)")
@@ -61,6 +68,7 @@ def launch(config: CaptureConfig | None = None) -> None:
     ocr_var = tk.BooleanVar(value=cfg.ocr)
     out_var = tk.StringVar(value=cfg.output_pdf)
     target_var = tk.StringVar(value=cfg.target_window)
+    topmost_var = tk.BooleanVar(value=True)
     status_var = tk.StringVar(value="Kindleを開いてStartを押すだけ。")
 
     controller_box: dict = {"ctrl": None, "thread": None}
@@ -187,6 +195,12 @@ def launch(config: CaptureConfig | None = None) -> None:
             ctrl.request_stop()
             status_var.set("Stopping after current page…")
 
+    def on_toggle_topmost():
+        try:
+            root.attributes("-topmost", bool(topmost_var.get()))
+        except tk.TclError:
+            pass
+
     # -- layout -----------------------------------------------------------
     frm = ttk.Frame(root, padding=12)
     frm.grid()
@@ -229,6 +243,10 @@ def launch(config: CaptureConfig | None = None) -> None:
     ttk.Checkbutton(frm, text="検索可能OCR層を付与 (要 ocrmypdf)",
                     variable=ocr_var).grid(row=row, column=0, columnspan=2,
                                            sticky="w", **pad)
+    row += 1
+    ttk.Checkbutton(frm, text="このパネルを常に最前面に表示",
+                    variable=topmost_var, command=on_toggle_topmost).grid(
+        row=row, column=0, columnspan=2, sticky="w", **pad)
     row += 1
     ttk.Label(frm, text="出力PDF").grid(row=row, column=0, sticky="w", **pad)
     ttk.Entry(frm, textvariable=out_var, width=28).grid(

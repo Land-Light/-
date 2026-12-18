@@ -99,7 +99,10 @@ def focus_and_bounds(
 
         win = max(candidates, key=lambda w: (w.width or 0) * (w.height or 0))
         _foreground(win)
-        if maximize:
+
+        # Maximise only if the window is clearly smaller than the screen, so we
+        # don't toggle an already-fullscreen reader back out of fullscreen.
+        if maximize and not _covers_monitor(win):
             try:
                 win.maximize()
             except Exception:
@@ -112,3 +115,14 @@ def focus_and_bounds(
         return _clip_to_monitor(region)
     except Exception:
         return None
+
+
+def _covers_monitor(win, frac: float = 0.95) -> bool:
+    """True if ``win`` already spans most of the primary monitor."""
+    try:
+        from .capture import primary_monitor_region
+        mon = primary_monitor_region()
+        return (win.width or 0) >= mon.width * frac and \
+               (win.height or 0) >= mon.height * frac
+    except Exception:
+        return False
