@@ -24,9 +24,9 @@ from typing import Callable, List, Optional
 
 from .capture import Capturer
 from .config import CaptureConfig
-from .image_ops import to_thumb
+from .image_ops import autocrop, to_thumb
 from .page_turn import PageTurner
-from .pdf_builder import add_ocr_layer, build_pdf, ocr_available, preprocess_images
+from .pdf_builder import add_ocr_layer, build_pdf, ocr_available
 from .stability import EndDetector, StableFrameWaiter
 
 
@@ -126,7 +126,17 @@ class CaptureController:
                     break
             else:
                 path = image_dir / f"page_{len(raw_paths):05d}.png"
-                frame.save(path)  # PNG => lossless
+                # Crop margins now, one page at a time, so there is no slow
+                # second pass over every image after the last page. PNG stays
+                # lossless; compress_level=1 keeps the per-page save fast.
+                to_save = frame
+                if self.cfg.autocrop:
+                    try:
+                        to_save = autocrop(frame, self.cfg.autocrop_tolerance,
+                                           self.cfg.autocrop_pad)
+                    except Exception:
+                        to_save = frame
+                to_save.save(path, compress_level=1)
                 raw_paths.append(path)
                 self._progress(len(raw_paths), "captured")
 
@@ -139,15 +149,10 @@ class CaptureController:
                                  message="no pages were captured")
 
         # -- assemble the PDF ---------------------------------------------
-        self._progress(len(raw_paths), "building PDF…")
-        proc_dir = image_dir / "_processed"
-        proc_paths = preprocess_images(
-            raw_paths, proc_dir,
-            autocrop_enabled=self.cfg.autocrop,
-            tolerance=self.cfg.autocrop_tolerance,
-            pad=self.cfg.autocrop_pad,
-        )
-        output = build_pdf(proc_paths, self.cfg.output_pdf)
+        # Pages were already cropped as they were captured, so finishing is
+        # just binding them into a PDF — no second pass over every image.
+        self._progress(len(raw_paths), f"PDF作成中… ({len(raw_paths)}ページ)")
+        output = build_pdf(raw_paths, self.cfg.output_pdf)
 
         ocr_applied = False
         message = ""
