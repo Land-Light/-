@@ -29,6 +29,11 @@ def build_parser() -> argparse.ArgumentParser:
                    help="capture rectangle: left top width height")
     p.add_argument("--fullscreen", action="store_true",
                    help="capture the whole primary monitor (no region needed)")
+    p.add_argument("--target-window", metavar="TITLE",
+                   help="focus the window whose title contains TITLE and "
+                        "capture just that window (default: Kindle)")
+    p.add_argument("--no-target-window", action="store_true",
+                   help="do not auto-focus a window; use --region/--fullscreen")
     p.add_argument("--key", help="page-turn key (default: right)")
     p.add_argument("--max-pages", type=int, help="safety cap on pages")
     p.add_argument("--settle", type=float, help="pause after each page turn (s)")
@@ -47,6 +52,10 @@ def config_from_args(args) -> CaptureConfig:
     if getattr(args, "fullscreen", False):
         from .capture import primary_monitor_region
         cfg.region = primary_monitor_region()
+    if args.target_window:
+        cfg.target_window = args.target_window
+    if getattr(args, "no_target_window", False):
+        cfg.capture_target_window = False
     if args.key:
         cfg.turn_key = args.key
     if args.max_pages is not None:
@@ -75,8 +84,12 @@ def main(argv=None) -> int:
         print(f"wrote {args.save_config}")
         return 0
 
-    # No region and no explicit headless intent -> GUI is the friendly default.
-    if args.gui or not cfg.region.is_valid:
+    # The GUI is the default unless the user expressed a headless capture
+    # intent (a region source on the command line).
+    wants_headless = (not args.gui) and bool(
+        args.region or args.fullscreen or args.target_window
+    )
+    if not wants_headless:
         from .gui import launch
         launch(cfg)
         return 0
@@ -86,10 +99,20 @@ def main(argv=None) -> int:
     from .controller import CaptureController
     from .page_turn import make_turner
 
+    # If no explicit region was given, try to focus the Kindle window and
+    # capture just its rectangle.
+    if not cfg.region.is_valid and cfg.capture_target_window and cfg.target_window:
+        from .window_focus import focus_and_bounds
+        r = focus_and_bounds(cfg.target_window)
+        if r is not None and r.is_valid:
+            cfg.region = r
+            print(f"targeting window '{cfg.target_window}': {r.as_tuple()}")
+
     try:
         cfg.validate()
-    except ValueError as e:
-        print(f"error: {e}", file=sys.stderr)
+    except ValueError:
+        print("error: no capture region. Use --fullscreen, --region L T W H, "
+              "or run the GUI (python -m kindle2pdf).", file=sys.stderr)
         return 2
 
     ctrl = CaptureController(

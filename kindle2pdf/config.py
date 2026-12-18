@@ -47,6 +47,13 @@ class CaptureConfig:
     # --- What to capture -------------------------------------------------
     region: Region = field(default_factory=Region)
 
+    # If set, find a window whose title contains this text, bring it to the
+    # front, and capture just that window's rectangle. This keeps the taskbar,
+    # the desktop and our own control panel out of the shot. Falls back to the
+    # chosen region / full screen when no such window is found (or off-Windows).
+    target_window: str = "Kindle"
+    capture_target_window: bool = True
+
     # --- How to turn the page -------------------------------------------
     # method: "key" (send a keystroke) or "click" (click a fixed point).
     turn_method: str = "key"
@@ -78,7 +85,7 @@ class CaptureConfig:
     ocr_language: str = "jpn+eng"      # tesseract language spec
 
     # --- Countdown before the run starts so the user can focus Kindle ----
-    start_delay: float = 4.0
+    start_delay: float = 6.0
 
     def validate(self) -> None:
         if not self.region.is_valid:

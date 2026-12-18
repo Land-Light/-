@@ -8,6 +8,7 @@ progress. Everything display-related is imported lazily inside ``launch``.
 from __future__ import annotations
 
 import threading
+import time
 from pathlib import Path
 
 from .config import CaptureConfig, Region
@@ -59,7 +60,8 @@ def launch(config: CaptureConfig | None = None) -> None:
     autocrop_var = tk.BooleanVar(value=cfg.autocrop)
     ocr_var = tk.BooleanVar(value=cfg.ocr)
     out_var = tk.StringVar(value=cfg.output_pdf)
-    status_var = tk.StringVar(value="Pick a region to begin.")
+    target_var = tk.StringVar(value=cfg.target_window)
+    status_var = tk.StringVar(value="Kindleを開いてStartを押すだけ。")
 
     controller_box: dict = {"ctrl": None, "thread": None}
 
@@ -88,17 +90,6 @@ def launch(config: CaptureConfig | None = None) -> None:
             set_region_label()
             status_var.set("Region set. Focus your Kindle window, then Start.")
 
-    def on_fullscreen():
-        # No region selection needed: capture the whole primary monitor.
-        from .capture import primary_monitor_region
-        try:
-            cfg.region = primary_monitor_region()
-        except Exception as e:
-            messagebox.showerror("Full-screen setup failed", str(e))
-            return
-        set_region_label()
-        status_var.set("Full screen set. Put Kindle in full screen, then Start.")
-
     def on_browse():
         p = filedialog.asksaveasfilename(
             defaultextension=".pdf", filetypes=[("PDF", "*.pdf")],
@@ -117,30 +108,64 @@ def launch(config: CaptureConfig | None = None) -> None:
         cfg.autocrop = bool(autocrop_var.get())
         cfg.ocr = bool(ocr_var.get())
         cfg.output_pdf = out_var.get()
+        cfg.target_window = target_var.get().strip()
+
+        def fail(title, err):
+            root.after(0, root.deiconify)
+            root.after(0, lambda: messagebox.showerror(title, str(err)))
+            root.after(0, lambda: _set_running(False))
+
+        # Hide our own control panel so it never appears in the capture, then
+        # resolve the capture region as late as possible (after we're hidden).
+        root.after(0, root.iconify)
+        time.sleep(0.4)
+
+        region_source = "region"
+        try:
+            if cfg.capture_target_window and cfg.target_window:
+                from .window_focus import focus_and_bounds
+                r = focus_and_bounds(cfg.target_window, exclude_title=root.title())
+                if r is not None and r.is_valid:
+                    cfg.region = r
+                    region_source = f"'{cfg.target_window}' ウィンドウ"
+            if not cfg.region.is_valid:
+                from .capture import primary_monitor_region
+                cfg.region = primary_monitor_region()
+                region_source = "全画面"
+        except Exception as e:
+            fail("準備に失敗しました", e)
+            return
+
         try:
             cfg.validate()
         except ValueError as e:
-            root.after(0, lambda: messagebox.showerror("Invalid settings", str(e)))
-            root.after(0, lambda: _set_running(False))
+            fail("設定が不正です", e)
             return
+
+        root.after(0, lambda: status_var.set(f"撮影対象: {region_source}"))
         ctrl = CaptureController(
             cfg, ScreenCapturer(cfg.region), make_turner(cfg), progress=progress)
         controller_box["ctrl"] = ctrl
         try:
             result = ctrl.run()
         except Exception as e:  # surface any runtime failure to the user
-            root.after(0, lambda: messagebox.showerror("Capture failed", str(e)))
-            root.after(0, lambda: _set_running(False))
+            fail("キャプチャに失敗しました", e)
             return
-        msg = f"Done: {result.pages_captured} pages → {result.output_pdf}"
+
+        root.after(0, root.deiconify)
+        msg = f"完了: {result.pages_captured} ページ → {result.output_pdf}"
+        if result.pages_captured <= 1:
+            msg += ("\n\n⚠ 1ページしか撮れていません。Kindleが前面・全画面に"
+                    "なっていない可能性があります。Kindleを全画面表示にして"
+                    "もう一度お試しください。")
         if result.reached_end:
-            msg += " (end of book detected)"
+            msg += "（最終ページを自動検知）"
         if result.stopped_early:
-            msg += " (stopped)"
+            msg += "（停止）"
         if result.message:
             msg += f"\n{result.message}"
         root.after(0, lambda: status_var.set(msg))
-        root.after(0, lambda: messagebox.showinfo("Finished", msg))
+        root.after(0, lambda: messagebox.showinfo("終了", msg))
         root.after(0, lambda: _set_running(False))
 
     def _set_running(running: bool):
@@ -148,14 +173,10 @@ def launch(config: CaptureConfig | None = None) -> None:
         stop_btn.config(state="normal" if running else "disabled")
 
     def on_start():
-        if not cfg.region.is_valid:
-            # Nothing selected: default to capturing the whole primary monitor,
-            # which is exactly right when the reader runs full-screen.
-            on_fullscreen()
-            if not cfg.region.is_valid:
-                return
+        # The worker resolves the region itself (Kindle window, else full
+        # screen), so there is nothing to set up here — just go.
         _set_running(True)
-        status_var.set("Starting…")
+        status_var.set("開始します…")
         t = threading.Thread(target=worker, daemon=True)
         controller_box["thread"] = t
         t.start()
@@ -170,52 +191,62 @@ def launch(config: CaptureConfig | None = None) -> None:
     frm = ttk.Frame(root, padding=12)
     frm.grid()
     row = 0
-    ttk.Button(frm, text="■ Use full screen", command=on_fullscreen).grid(
-        row=row, column=0, sticky="w", **pad)
-    ttk.Label(frm, textvariable=region_var).grid(row=row, column=1, columnspan=2,
-                                                 sticky="w", **pad)
+    ttk.Label(frm, text="① Kindleを開いて全画面にする", foreground="#333").grid(
+        row=row, column=0, columnspan=3, sticky="w", **pad)
     row += 1
-    ttk.Button(frm, text="① Pick region (optional)", command=on_pick).grid(
-        row=row, column=0, sticky="w", **pad)
-    ttk.Label(frm, text="※全画面ならこの操作は不要").grid(
-        row=row, column=1, columnspan=2, sticky="w", **pad)
+    ttk.Label(frm, text="② ▶ Start を押すだけ", foreground="#333").grid(
+        row=row, column=0, columnspan=3, sticky="w", **pad)
     row += 1
-    ttk.Label(frm, text="Page-turn key").grid(row=row, column=0, sticky="w", **pad)
+    ttk.Separator(frm, orient="horizontal").grid(
+        row=row, column=0, columnspan=3, sticky="we", pady=6)
+    row += 1
+    ttk.Label(frm, text="対象ウィンドウ名").grid(row=row, column=0, sticky="w", **pad)
+    ttk.Entry(frm, textvariable=target_var, width=16).grid(
+        row=row, column=1, sticky="w", **pad)
+    ttk.Label(frm, text="（この名前の窓を自動で前面化）").grid(
+        row=row, column=2, sticky="w")
+    row += 1
+    ttk.Label(frm, text="ページ送りキー").grid(row=row, column=0, sticky="w", **pad)
     ttk.Combobox(frm, textvariable=key_var, width=12,
                  values=["right", "left", "pagedown", "pageup", "space"]).grid(
         row=row, column=1, sticky="w", **pad)
     row += 1
-    ttk.Label(frm, text="Max pages").grid(row=row, column=0, sticky="w", **pad)
+    ttk.Label(frm, text="最大ページ数").grid(row=row, column=0, sticky="w", **pad)
     ttk.Entry(frm, textvariable=pages_var, width=10).grid(
         row=row, column=1, sticky="w", **pad)
     row += 1
-    ttk.Label(frm, text="Settle delay (s)").grid(row=row, column=0, sticky="w", **pad)
+    ttk.Label(frm, text="ページ送り後の待機(秒)").grid(row=row, column=0, sticky="w", **pad)
     ttk.Entry(frm, textvariable=settle_var, width=10).grid(
         row=row, column=1, sticky="w", **pad)
     row += 1
-    ttk.Label(frm, text="Start delay (s)").grid(row=row, column=0, sticky="w", **pad)
+    ttk.Label(frm, text="開始までの待機(秒)").grid(row=row, column=0, sticky="w", **pad)
     ttk.Entry(frm, textvariable=delay_var, width=10).grid(
         row=row, column=1, sticky="w", **pad)
     row += 1
-    ttk.Checkbutton(frm, text="Auto-crop margins", variable=autocrop_var).grid(
+    ttk.Checkbutton(frm, text="余白を自動トリミング", variable=autocrop_var).grid(
         row=row, column=0, columnspan=2, sticky="w", **pad)
     row += 1
-    ttk.Checkbutton(frm, text="Searchable OCR layer (needs ocrmypdf)",
+    ttk.Checkbutton(frm, text="検索可能OCR層を付与 (要 ocrmypdf)",
                     variable=ocr_var).grid(row=row, column=0, columnspan=2,
                                            sticky="w", **pad)
     row += 1
-    ttk.Label(frm, text="Output PDF").grid(row=row, column=0, sticky="w", **pad)
+    ttk.Label(frm, text="出力PDF").grid(row=row, column=0, sticky="w", **pad)
     ttk.Entry(frm, textvariable=out_var, width=28).grid(
         row=row, column=1, sticky="w", **pad)
     ttk.Button(frm, text="…", width=3, command=on_browse).grid(
         row=row, column=2, sticky="w")
+    row += 1
+    ttk.Button(frm, text="範囲を手動指定 (任意)", command=on_pick).grid(
+        row=row, column=0, sticky="w", **pad)
+    ttk.Label(frm, textvariable=region_var).grid(
+        row=row, column=1, columnspan=2, sticky="w", **pad)
     row += 1
     start_btn = ttk.Button(frm, text="▶ Start", command=on_start)
     start_btn.grid(row=row, column=0, sticky="we", **pad)
     stop_btn = ttk.Button(frm, text="■ Stop", command=on_stop, state="disabled")
     stop_btn.grid(row=row, column=1, sticky="we", **pad)
     row += 1
-    ttk.Label(frm, textvariable=status_var, wraplength=360,
+    ttk.Label(frm, textvariable=status_var, wraplength=380,
               foreground="#0066aa").grid(row=row, column=0, columnspan=3,
                                          sticky="w", **pad)
 
