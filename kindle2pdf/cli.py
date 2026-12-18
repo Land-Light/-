@@ -39,6 +39,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--settle", type=float, help="pause after each page turn (s)")
     p.add_argument("--start-delay", type=float, help="countdown before starting (s)")
     p.add_argument("--out", help="output PDF path")
+    p.add_argument("--no-timestamp", action="store_true",
+                   help="use --out as-is instead of adding a date-time stamp")
     p.add_argument("--no-autocrop", action="store_true", help="keep full frames")
     p.add_argument("--ocr", action="store_true", help="add a searchable text layer")
     p.add_argument("--keep-images", action="store_true", help="keep the page PNGs")
@@ -66,6 +68,8 @@ def config_from_args(args) -> CaptureConfig:
         cfg.start_delay = args.start_delay
     if args.out:
         cfg.output_pdf = args.out
+    if getattr(args, "no_timestamp", False):
+        cfg.timestamp_output = False
     if args.no_autocrop:
         cfg.autocrop = False
     if args.ocr:
@@ -115,6 +119,8 @@ def main(argv=None) -> int:
               "or run the GUI (python -m kindle2pdf).", file=sys.stderr)
         return 2
 
+    # Give each run its own file.
+    cfg.output_pdf = cfg.resolved_output()
     ctrl = CaptureController(
         cfg, ScreenCapturer(cfg.region), make_turner(cfg),
         progress=lambda i, note: print(f"[{i:>4}] {note}"),

@@ -69,6 +69,7 @@ def launch(config: CaptureConfig | None = None) -> None:
     out_var = tk.StringVar(value=cfg.output_pdf)
     target_var = tk.StringVar(value=cfg.target_window)
     topmost_var = tk.BooleanVar(value=True)
+    timestamp_var = tk.BooleanVar(value=cfg.timestamp_output)
     status_var = tk.StringVar(value="Kindleを開いてStartを押すだけ。")
 
     controller_box: dict = {"ctrl": None, "thread": None}
@@ -116,6 +117,7 @@ def launch(config: CaptureConfig | None = None) -> None:
         cfg.autocrop = bool(autocrop_var.get())
         cfg.ocr = bool(ocr_var.get())
         cfg.output_pdf = out_var.get()
+        cfg.timestamp_output = bool(timestamp_var.get())
         cfg.target_window = target_var.get().strip()
 
         def fail(title, err):
@@ -151,6 +153,8 @@ def launch(config: CaptureConfig | None = None) -> None:
             return
 
         root.after(0, lambda: status_var.set(f"撮影対象: {region_source}"))
+        # Resolve the output name now so each run lands in its own file.
+        cfg.output_pdf = cfg.resolved_output()
         ctrl = CaptureController(
             cfg, ScreenCapturer(cfg.region), make_turner(cfg), progress=progress)
         controller_box["ctrl"] = ctrl
@@ -253,6 +257,10 @@ def launch(config: CaptureConfig | None = None) -> None:
         row=row, column=1, sticky="w", **pad)
     ttk.Button(frm, text="…", width=3, command=on_browse).grid(
         row=row, column=2, sticky="w")
+    row += 1
+    ttk.Checkbutton(frm, text="ファイル名に日時を付ける（毎回別ファイル）",
+                    variable=timestamp_var).grid(
+        row=row, column=0, columnspan=3, sticky="w", **pad)
     row += 1
     ttk.Button(frm, text="範囲を手動指定 (任意)", command=on_pick).grid(
         row=row, column=0, sticky="w", **pad)

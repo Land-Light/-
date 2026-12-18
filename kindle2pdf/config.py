@@ -76,6 +76,7 @@ class CaptureConfig:
 
     # --- Output ----------------------------------------------------------
     output_pdf: str = "kindle_book.pdf"
+    timestamp_output: bool = True      # add a date-time stamp so each run is unique
     keep_images: bool = False          # keep the intermediate PNGs
     image_dir: Optional[str] = None    # where PNGs go (temp dir if None)
     autocrop: bool = True              # trim uniform margins for a clean scan
@@ -96,6 +97,17 @@ class CaptureConfig:
             raise ValueError("turn_method 'click' requires click_point")
         if self.max_pages <= 0:
             raise ValueError("max_pages must be positive")
+
+    def resolved_output(self) -> str:
+        """The actual file to write: timestamped when enabled, never clobbering.
+
+        Call this once, right before a run, and assign it back to
+        ``output_pdf`` so the controller and the final message agree.
+        """
+        from .naming import timestamped_path, unique_path
+        base = timestamped_path(self.output_pdf) if self.timestamp_output \
+            else self.output_pdf
+        return unique_path(base)
 
     # --- Persistence -----------------------------------------------------
     def to_json(self) -> str:
