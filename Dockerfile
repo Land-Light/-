@@ -8,8 +8,10 @@ RUN apt-get update \
 WORKDIR /app
 
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt \
-    && playwright install --with-deps chromium
+# 採点はブックマークレット方式でサーバー側ブラウザを使わないため、Chromium は入れない
+# (playwright本体は toshin_fetcher が関数内で遅延 import するのみで、import 時には不要)。
+# これでビルドが軽く・安定する(旧 `playwright install --with-deps chromium` は重く失敗しやすかった)。
+RUN pip install --no-cache-dir -r requirements.txt
 
 COPY . .
 
