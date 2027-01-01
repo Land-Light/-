@@ -37,7 +37,7 @@ from grader import (
 MODEL = "claude-sonnet-5"
 
 # 稼働中コードの版(診断表示用。変更のたびに更新して反映済みか判別できるように)
-GRADER_BUILD = "cost-7b"
+GRADER_BUILD = "dai-filter-8"
 
 _RENDER_SCALE = 2.0  # 手書き判読用に高めの解像度で描画する
 
@@ -525,6 +525,39 @@ def _hint_from_title(title: str) -> str:
     return f"{uni} {m_year.group(1)}年度 {dai}".strip()
 
 
+_DAI_A2K = {"1": "一", "2": "二", "3": "三", "4": "四", "5": "五",
+            "6": "六", "7": "七", "8": "八", "9": "九", "10": "十"}
+_DAI_K2A = {v: k for k, v in _DAI_A2K.items()}
+
+
+def _filter_reference_by_dai(reference: str, exam_hint: str) -> str:
+    """参照実例を『判別した大問』のセクションだけに絞る(精度不変・コスト削減)。
+
+    exam_hint の「第N問」に一致する === 見出し === のセクションだけ残す。
+    算用数字/漢数字の表記ゆれ(第3問/第三問)を吸収。該当が無ければ元のまま返す
+    (安全側)。同じ大問に複数の出典(コース/選択問題)がある場合は全部残す。
+    """
+    m = re.search(r"第\s*([0-9一二三四五六七八九十]+)\s*問", exam_hint or "")
+    if not m:
+        return reference
+    num = m.group(1)
+    forms = {f"第{num}問"}
+    if num in _DAI_A2K:
+        forms.add(f"第{_DAI_A2K[num]}問")
+    if num in _DAI_K2A:
+        forms.add(f"第{_DAI_K2A[num]}問")
+    # === 見出し === ごとに分割
+    chunks = re.split(r"(?m)(?=^=== )", reference)
+    kept = []
+    for c in chunks:
+        head = c.split("\n", 1)[0]
+        if head.startswith("=== ") and any(f in head for f in forms):
+            kept.append(c.strip())
+    if not kept:
+        return reference  # 一致なし → 絞らない(安全側)
+    return "\n\n".join(kept)
+
+
 def decide_tensakit_marks(
     page_images: List[bytes],
     sections: List[dict],
@@ -585,6 +618,11 @@ def decide_tensakit_marks(
     system_blocks = [{"type": "text", "text": SYSTEM_PROMPT}]
     matched = bool(exam_hint) and exam_hint != "不明"
     reference = select_reference(exam_hint) if matched else ""
+    # コスト対策(精度不変): 採点するのはその1大問だけなので、判別した大問
+    # (タイトルの「第N問」)の採点基準だけに絞る。年度内の他大問の解答・解説・
+    # 採点基準(しばしば画像より大きい)を送らずに済み、参照トークンを大きく削減。
+    if reference:
+        reference = _filter_reference_by_dai(reference, exam_hint)
     heads = re.findall(r"=== (.*?) ===", reference or "")
     # コスト対策: 特定の試験(その年度の数セクション)に絞れた時だけ採点基準を渡す。
     # 判別できず全コーパス(数十セクション・十数万トークン)になる場合は、送っても
