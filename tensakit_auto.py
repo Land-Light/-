@@ -263,3 +263,240 @@ def list_ungraded(sess) -> dict:
         sid = _sheet_field(s, "id", "asId", "as_id", "sheetId")
         ungraded.append({"id": sid, "name": name, "status": status})
     return {"total": len(sheets), "ungraded": ungraded}
+
+
+# ---------------------------------------------------------------------------
+# 段階2準備: サンプル取得(構造だけ返す・個人情報/本文は伏せる)
+# ---------------------------------------------------------------------------
+import re as _re  # noqa: E402
+
+_UUID_RE = _re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+                       r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+_B64_RE = _re.compile(r"^[A-Za-z0-9+/=\r\n]+$")
+# 個人情報とみなすキー(小文字比較)。exam_title の "name" は構造に必要なので除外。
+_PII_KEYS = {
+    "email", "mail", "mailaddress", "emailaddress", "tel", "phone", "phonenumber",
+    "電話", "電話番号", "氏名", "studentname", "username", "user_name", "studentnumber",
+    "student_number", "生徒番号", "address", "住所", "birthday", "birthdate", "生年月日",
+    "school", "志望校", "lastname", "firstname", "familyname", "givenname",
+    "kana", "furigana", "ふりがな", "せいと",
+}
+# 自由記述(本文は返さず型・文字数だけ)。採点基準の label/description 等は保持する。
+_COMMENT_KEYS = {"comment", "comments", "freetext", "free_text", "feedback",
+                 "memo", "note", "notes", "講評", "コメント", "総評"}
+
+
+def _meta_str(v):
+    """文字列を『型・文字数』だけに伏せる。"""
+    s = v if isinstance(v, str) else str(v)
+    return {"__redacted__": "text", "type": type(v).__name__, "len": len(s)}
+
+
+def _meta_b64(v):
+    s = v if isinstance(v, str) else str(v)
+    return {"__redacted__": "base64", "len": len(s), "prefix": s[:8]}
+
+
+def _looks_b64(v) -> bool:
+    return isinstance(v, str) and len(v) > 400 and bool(_B64_RE.match(v.strip()))
+
+
+# 値が「IDの参照リスト」になっているキー(小文字)。要素を一貫置換する。
+_ID_LIST_KEYS = {"additions", "deductions", "studentchoiceids", "choices",
+                 "additionids", "deductionids", "choiceids"}
+
+
+def _make_redactor():
+    """sheet 詳細とバックアップで共有する伏せ字化器(collect→apply の2段)。
+
+    まず両ドキュメントから『既知のID(文字列)』を収集して ID_n を割り当て、
+    次に両ドキュメントで、値・辞書キーを問わずその文字列を一貫して ID_n に置換する。
+    これにより sheet のツリー上のID と backup の参照(リスト要素・辞書キー)が対応する。
+    返り値: (collect(node), apply(node,path)->node, redacted_paths, idmap)
+    ※ ビット衝突(配点など小さな整数とIDの取り違え)を避けるため、置換対象は文字列のみ。
+    """
+    idmap: dict = {}
+    redacted: list = []
+
+    def reg(v):
+        if isinstance(v, str) and v and v not in idmap:
+            idmap[v] = f"ID_{len(idmap) + 1}"
+
+    def collect(node):
+        if isinstance(node, dict):
+            for k, v in node.items():
+                kl = str(k).lower()
+                if _UUID_RE.match(str(k)):
+                    reg(k)  # 辞書キー自体がID(例: correctionsEntity が criterionId でキー化)
+                if kl.endswith("id") and isinstance(v, str):
+                    reg(v)
+                elif (kl.endswith("ids") or kl in _ID_LIST_KEYS) and isinstance(v, list):
+                    for x in v:
+                        reg(x)
+                elif isinstance(v, str) and _UUID_RE.match(v):
+                    reg(v)
+                collect(v)
+        elif isinstance(node, list):
+            for x in node:
+                collect(x)
+        elif isinstance(node, str) and _UUID_RE.match(node):
+            reg(node)
+
+    def apply(node, path=""):
+        if isinstance(node, dict):
+            out = {}
+            for k, v in node.items():
+                kl = str(k).lower()
+                p = f"{path}.{k}" if path else k
+                nk = idmap.get(str(k), k)  # キーがIDなら置換
+                if kl in _PII_KEYS:
+                    out[nk] = "<redacted:pii>"; redacted.append((p, "PII"))
+                elif kl in _COMMENT_KEYS:
+                    out[nk] = _meta_str(v); redacted.append((p, "free-text"))
+                elif kl == "file" or _looks_b64(v):
+                    out[nk] = _meta_b64(v); redacted.append((p, "base64/pdf"))
+                else:
+                    out[nk] = apply(v, p)
+            return out
+        if isinstance(node, list):
+            return [apply(x, path + "[]") for x in node]
+        if isinstance(node, str):
+            return idmap.get(node, node)
+        return node
+
+    return collect, apply, redacted, idmap
+
+
+
+def _summarize(node, path="", out=None, depth=0):
+    """構造サマリー: JSONパス・型・配列長を一覧化(配列は先頭要素のみ展開)。"""
+    if out is None:
+        out = []
+    if depth > 40:
+        return out
+    if isinstance(node, dict):
+        if path:
+            out.append(f"{path}: object({len(node)} keys)")
+        for k, v in node.items():
+            _summarize(v, f"{path}.{k}" if path else k, out, depth + 1)
+    elif isinstance(node, list):
+        out.append(f"{path}: array(len={len(node)})")
+        if node:
+            _summarize(node[0], path + "[0]", out, depth + 1)
+    else:
+        t = type(node).__name__
+        if isinstance(node, str):
+            out.append(f"{path}: str (len={len(node)})")
+        else:
+            out.append(f"{path}: {t} = {node!r}"[:160])
+    return out
+
+
+def get_sheet(sess, sid):
+    r = sess.get(API_BASE + f"tensaku-be/correction/sheets/{sid}", timeout=30)
+    r.raise_for_status()
+    return r.json()
+
+
+def get_edit_backup(sess, as_id):
+    """編集バックアップ JSON を取得(署名付き download URL 経由)。無ければ None。"""
+    r = sess.get(API_BASE + "tensaku-be/edit_backups/urls",
+                 params={"as_id": as_id}, timeout=30)
+    if r.status_code != 200:
+        return None
+    urls = r.json() if r.content else {}
+    dl = None
+    if isinstance(urls, dict):
+        for k in ("download", "downloadUrl", "download_url", "get", "getUrl"):
+            if isinstance(urls.get(k), str):
+                dl = urls[k]; break
+        if not dl:
+            for v in urls.values():
+                if isinstance(v, str) and v.startswith("http"):
+                    dl = v; break
+    if not dl:
+        return None
+    rr = requests.get(dl, timeout=30)
+    if rr.status_code != 200 or not rr.content:
+        return None
+    try:
+        return rr.json()
+    except ValueError:
+        return None
+
+
+def _backup_has_corrections(backup) -> bool:
+    try:
+        ce = backup["v1"]["correctionsEntity"]
+    except (KeyError, TypeError):
+        ce = backup if isinstance(backup, dict) else {}
+    s = json.dumps(ce, ensure_ascii=False)
+    # 何らかの採点が入っていそうか(ざっくり)
+    return any(key in s for key in ("additions", "deductions", "studentChoiceIds")) \
+        and any(ch.isdigit() for ch in s)
+
+
+def build_sample(sess) -> dict:
+    """未提出1件の sheet 詳細と、採点済み1件の編集バックアップを取得し、
+    個人情報・PDF本文・自由記述を伏せて構造だけ返す。ID は両者で一貫置換。"""
+    collect, apply, redacted_paths, idmap = _make_redactor()
+    result = {"note": "個人情報・PDF本文・自由記述は伏せ字化済み。IDは両ドキュメントで一貫置換。"}
+
+    r = sess.get(API_BASE + "tensaku-be/correction/sheets",
+                 params={"includeDemo": "false"}, timeout=30)
+    r.raise_for_status()
+    sheets = _as_sheet_list(r.json())
+
+    ungraded = [s for s in sheets if isinstance(s, dict)
+                and _sheet_field(s, "status") != "submitted"]
+    graded = [s for s in sheets if isinstance(s, dict)
+              and _sheet_field(s, "status") == "submitted"]
+
+    # --- まず両方の生データを取得(ID収集を両ドキュメント横断で行うため) ---
+    sheet_raw = None
+    if ungraded:
+        sid = _sheet_field(ungraded[0], "id", "asId", "as_id", "sheetId")
+        try:
+            sheet_raw = get_sheet(sess, sid)
+        except Exception as e:  # noqa: BLE001
+            result["sheet_detail_error"] = type(e).__name__ + ": " + str(e)[:200]
+    else:
+        result["sheet_detail_error"] = "未提出の答案が見つかりません。"
+
+    backup_raw = None
+    for s in graded[:8]:
+        gid = _sheet_field(s, "id", "asId", "as_id", "sheetId")
+        try:
+            bk = get_edit_backup(sess, gid)
+        except Exception:  # noqa: BLE001
+            bk = None
+        if bk and _backup_has_corrections(bk):
+            backup_raw = bk; break
+        if bk and backup_raw is None:
+            backup_raw = bk  # 採点入りが無ければ空でも1件は見せる
+    if backup_raw is None and "sheet_detail_error" not in result:
+        result.setdefault("edit_backup_error", "編集バックアップを取得できませんでした。")
+    elif backup_raw is None:
+        result.setdefault("edit_backup_error", "編集バックアップを取得できませんでした。")
+
+    # --- ID を両ドキュメントから収集 → 両方に一貫適用 ---
+    if sheet_raw is not None:
+        collect(sheet_raw)
+    if backup_raw is not None:
+        collect(backup_raw)
+    if sheet_raw is not None:
+        result["sheet_detail"] = apply(sheet_raw)
+        result["sheet_detail_summary"] = _summarize(result["sheet_detail"])
+    if backup_raw is not None:
+        result["edit_backup"] = apply(backup_raw)
+        result["edit_backup_summary"] = _summarize(result["edit_backup"])
+
+    # 伏せ字化で消した項目の一覧(パスと理由)
+    seen = set(); rp = []
+    for p, why in redacted_paths:
+        key = (p.split("[")[0], why)
+        if key not in seen:
+            seen.add(key); rp.append({"path": p, "reason": why})
+    result["redacted"] = rp[:200]
+    result["id_placeholders"] = len(idmap)
+    return result

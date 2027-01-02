@@ -299,22 +299,25 @@ _pending_login: dict = {}  # MFA の途中状態(key → {session, challenge_nam
 def _auto_guard():
     """無人採点の管理エンドポイントを APP_PASSWORD で保護する。
 
-    APP_PASSWORD 未設定時は安全側で無効化(401)。一致すれば None。
+    APP_PASSWORD 未設定時は安全側で無効化(503)。一致すれば None。
+    比較は定数時間(タイミング攻撃対策)。ヘッダー X-App-Password を優先。
     """
+    import hmac
     pw = os.environ.get("APP_PASSWORD", "")
     if not pw:
         return ("APP_PASSWORD が未設定のため、この機能は無効です(環境変数を設定してください)。", 503)
-    given = (request.values.get("app_password")
-             or request.headers.get("X-App-Password", ""))
-    if given != pw:
+    given = (request.headers.get("X-App-Password", "")
+             or request.values.get("app_password") or "")
+    if not hmac.compare_digest(given, pw):
         return ("APP_PASSWORD が違います。", 401)
     return None
 
 
-def _login_page(body: str) -> str:
-    return (
+def _login_page(body: str):
+    html = (
         "<!doctype html><meta charset='utf-8'>"
         "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+        "<meta name='referrer' content='no-referrer'>"
         "<title>Tensakit ログイン</title>"
         "<style>body{font:15px system-ui;margin:0;background:#f4f6f8;color:#111}"
         ".box{max-width:460px;margin:24px auto;background:#fff;padding:20px;border-radius:12px;"
@@ -328,6 +331,11 @@ def _login_page(body: str) -> str:
         ".ok{background:#e9f7ef;color:#137a4d;padding:10px;border-radius:8px;margin-bottom:10px}</style>"
         "<div class='box'>" + body + "</div>"
     )
+    # refresh token を表示する画面もあるため、キャッシュ・リファラを抑止。
+    resp = Response(html, mimetype="text/html")
+    resp.headers["Cache-Control"] = "no-store"
+    resp.headers["Referrer-Policy"] = "no-referrer"
+    return resp
 
 
 @app.route("/tensakit-login", methods=["GET", "POST"])
@@ -440,7 +448,37 @@ def api_tensakit_auto_status():
             out["detection"] = ta.list_ungraded(sess)
         except Exception as e:  # noqa: BLE001
             out["detection_error"] = type(e).__name__ + ": " + str(e)[:200]
-    return jsonify(out)
+    resp = jsonify(out)
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+@app.route("/api/tensakit-auto/sample", methods=["GET"])
+def api_tensakit_auto_sample():
+    """段階2準備の診断用: sheet詳細と編集バックアップを取得し、個人情報・PDF本文・
+    自由記述を伏せて『構造だけ』返す。環境変数 TENSAKIT_SAMPLE_EXPORT=1 のときのみ有効。
+
+    ・認証は X-App-Password ヘッダー(定数時間比較)。クエリでは受けない。
+    ・無効時は 404(機能の存在を隠す)。取得後は環境変数を消せば閉じられる。
+    """
+    if os.environ.get("TENSAKIT_SAMPLE_EXPORT", "") != "1":
+        abort(404)
+    import hmac
+    pw = os.environ.get("APP_PASSWORD", "")
+    given = request.headers.get("X-App-Password", "")
+    if not pw or not hmac.compare_digest(given, pw):
+        # 存在を隠すため 404(鍵違いでも同じ応答)
+        abort(404)
+    import tensakit_auto as ta
+    try:
+        sess = ta.get_session()
+        data = ta.build_sample(sess)
+    except Exception as e:  # noqa: BLE001
+        data = {"error": type(e).__name__ + ": " + str(e)[:200]}
+    resp = jsonify(data)
+    resp.headers["Cache-Control"] = "no-store"
+    resp.headers["Referrer-Policy"] = "no-referrer"
+    return resp
 
 
 @app.route("/tensakit-bm.js")
