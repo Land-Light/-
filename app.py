@@ -289,6 +289,160 @@ def api_tensakit_decide():
     return jsonify({"sections": out, "debug": debug})
 
 
+# ---------------------------------------------------------------------------
+# Tensakit 無人採点(段階1: 認証＋未提出検知)
+# 認証情報の扱いは tensakit_auto.py を参照。ログイン画面・実行系は APP_PASSWORD で保護。
+# ---------------------------------------------------------------------------
+_pending_login: dict = {}  # MFA の途中状態(key → {session, challenge_name, username})。プロセス内一時保持。
+
+
+def _auto_guard():
+    """無人採点の管理エンドポイントを APP_PASSWORD で保護する。
+
+    APP_PASSWORD 未設定時は安全側で無効化(401)。一致すれば None。
+    """
+    pw = os.environ.get("APP_PASSWORD", "")
+    if not pw:
+        return ("APP_PASSWORD が未設定のため、この機能は無効です(環境変数を設定してください)。", 503)
+    given = (request.values.get("app_password")
+             or request.headers.get("X-App-Password", ""))
+    if given != pw:
+        return ("APP_PASSWORD が違います。", 401)
+    return None
+
+
+def _login_page(body: str) -> str:
+    return (
+        "<!doctype html><meta charset='utf-8'>"
+        "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+        "<title>Tensakit ログイン</title>"
+        "<style>body{font:15px system-ui;margin:0;background:#f4f6f8;color:#111}"
+        ".box{max-width:460px;margin:24px auto;background:#fff;padding:20px;border-radius:12px;"
+        "box-shadow:0 2px 12px rgba(0,0,0,.08)}h2{margin:.2em 0 .6em}"
+        "label{display:block;margin:10px 0 4px;font-size:13px;color:#445}"
+        "input{width:100%;padding:10px;border:1px solid #ccd;border-radius:8px;font-size:15px;box-sizing:border-box}"
+        "button{margin-top:16px;width:100%;padding:11px;border:0;border-radius:8px;background:#0d2a4d;color:#fff;font-weight:700;font-size:15px}"
+        ".note{font-size:12px;color:#667;margin-top:12px;line-height:1.5}"
+        ".tok{word-break:break-all;background:#eef;padding:10px;border-radius:8px;font:12px monospace}"
+        ".err{background:#fdecec;color:#8f1f1f;padding:10px;border-radius:8px;margin-bottom:10px}"
+        ".ok{background:#e9f7ef;color:#137a4d;padding:10px;border-radius:8px;margin-bottom:10px}</style>"
+        "<div class='box'>" + body + "</div>"
+    )
+
+
+@app.route("/tensakit-login", methods=["GET", "POST"])
+def tensakit_login():
+    import html as _html
+    import uuid as _uuid
+    import tensakit_auto as ta
+
+    def esc(x):
+        return _html.escape(str(x or ""))
+
+    if request.method == "GET":
+        return _login_page(
+            "<h2>Tensakit ログイン</h2>"
+            "<form method='post'>"
+            "<input type='hidden' name='step' value='1'>"
+            "<label>APP_PASSWORD(このサイトの管理パスワード)</label>"
+            "<input name='app_password' type='password' autocomplete='off'>"
+            "<label>Tensakit ユーザー名(メール等)</label>"
+            "<input name='username' autocomplete='off'>"
+            "<label>Tensakit パスワード</label>"
+            "<input name='password' type='password' autocomplete='off'>"
+            "<button type='submit'>ログイン(認証コードを送信)</button>"
+            "<div class='note'>パスワードは認証の瞬間だけ使い、保存もログ出力もしません。"
+            "メール認証コード(MFA)が届いたら次の画面で入力してください。</div></form>"
+        )
+
+    # POST: まず APP_PASSWORD 検証
+    g = _auto_guard()
+    if g:
+        return _login_page("<div class='err'>" + esc(g[0]) + "</div>"
+                           "<p><a href='/tensakit-login'>戻る</a></p>"), g[1]
+    step = request.form.get("step", "1")
+    try:
+        if step == "1":
+            username = request.form.get("username", "").strip()
+            password = request.form.get("password", "")
+            if not username or not password:
+                raise ValueError("ユーザー名とパスワードを入力してください。")
+            res = ta.begin_login(username, password)
+            if res["status"] == "ok":
+                rt = res["tokens"].get("refresh_token", "")
+                if rt:
+                    ta.save_refresh_token(rt)
+                return _login_page(
+                    "<div class='ok'>ログイン成功(MFA無し)。</div>"
+                    "<p>永続化のため、次の refresh token を Render の環境変数 "
+                    "<code>TENSAKIT_REFRESH_TOKEN</code> に貼ってください(約30日有効):</p>"
+                    "<div class='tok'>" + esc(rt) + "</div>"
+                )
+            # MFA へ
+            key = _uuid.uuid4().hex
+            _pending_login[key] = {
+                "session": res["session"], "challenge_name": res["challenge_name"],
+                "username": res["username"], "at": __import__("time").time(),
+            }
+            return _login_page(
+                "<div class='ok'>パスワード認証OK。メールに届いた認証コードを入力してください。</div>"
+                "<form method='post'>"
+                "<input type='hidden' name='step' value='2'>"
+                "<input type='hidden' name='pending' value='" + esc(key) + "'>"
+                "<label>APP_PASSWORD</label>"
+                "<input name='app_password' type='password' autocomplete='off'>"
+                "<label>メール認証コード</label>"
+                "<input name='code' autocomplete='one-time-code' inputmode='numeric'>"
+                "<button type='submit'>コードを確認してログイン完了</button></form>"
+            )
+        else:  # step 2: MFA コード
+            key = request.form.get("pending", "")
+            pend = _pending_login.get(key)
+            if not pend:
+                raise ValueError("セッションが切れました。最初からやり直してください。")
+            code = request.form.get("code", "").strip()
+            if not code:
+                raise ValueError("認証コードを入力してください。")
+            tokens = ta.complete_mfa(
+                pend["username"], code, pend["challenge_name"], pend["session"])
+            _pending_login.pop(key, None)
+            rt = tokens.get("refresh_token", "")
+            if rt:
+                ta.save_refresh_token(rt)
+            return _login_page(
+                "<div class='ok'>ログイン成功。</div>"
+                "<p>永続化のため、次の refresh token を Render の環境変数 "
+                "<code>TENSAKIT_REFRESH_TOKEN</code> に貼ってください(約30日有効)。"
+                "これでコンテナ再起動後も自動でセッションを張れます:</p>"
+                "<div class='tok'>" + esc(rt) + "</div>"
+                "<div class='note'>貼り付け後、<a href='/tensakit-login'>この画面</a>を離れてOK。"
+                "状態は /api/tensakit-auto/status で確認できます。</div>"
+            )
+    except Exception as e:  # noqa: BLE001 — 失敗内容を画面に表示(機微情報は出さない)
+        return _login_page(
+            "<div class='err'>ログインに失敗しました: " + esc(type(e).__name__)
+            + " " + esc(str(e)[:200]) + "</div>"
+            "<p><a href='/tensakit-login'>最初からやり直す</a></p>"
+        )
+
+
+@app.route("/api/tensakit-auto/status", methods=["GET"])
+def api_tensakit_auto_status():
+    g = _auto_guard()
+    if g:
+        return (jsonify({"error": g[0]}), g[1])
+    import tensakit_auto as ta
+    st = ta.token_status()
+    out = {"auth": st}
+    if st.get("logged_in"):
+        try:
+            sess = ta.get_session()
+            out["detection"] = ta.list_ungraded(sess)
+        except Exception as e:  # noqa: BLE001
+            out["detection_error"] = type(e).__name__ + ": " + str(e)[:200]
+    return jsonify(out)
+
+
 @app.route("/tensakit-bm.js")
 def tensakit_bm_js():
     """ブックマークレット本体(Tensakit画面に注入されるスクリプト)を配信する。"""
